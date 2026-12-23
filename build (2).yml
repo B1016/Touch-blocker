@@ -1,0 +1,335 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/b/touchblocker app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.b.touchblocker'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.b.touchblocker'
+                  minSdk 22
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Touch Blocker" android:icon="@android:drawable/ic_lock_lock"
+                android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".BlockService" android:exported="true" android:label="Touch Blocker"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/service"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
+              android:description="@string/about"/>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="about">Blocks touches on areas you draw. Press Volume Down 3 times quickly to turn blocking on or off.</string></resources>
+          EOF
+          cat > app/src/main/java/com/b/touchblocker/MainActivity.java <<'EOF'
+          package com.b.touchblocker;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER);
+                  l.setPadding(80, 80, 80, 80);
+                  TextView t = new TextView(this);
+                  t.setText("Press Volume Down 3 times quickly to turn blocking on or off at any time.");
+                  t.setGravity(Gravity.CENTER);
+                  l.addView(t);
+                  BlockService.button(l, "1. Turn on the service",
+                          () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  BlockService.button(l, "2. Draw blocked areas", () -> { if (ready()) BlockService.me.edit(); });
+                  BlockService.button(l, "Blocking on / off", () -> flip("on", true));
+                  BlockService.button(l, "Show / hide red areas", () -> flip("show", false));
+                  setContentView(l);
+              }
+
+              boolean ready() {
+                  if (BlockService.me == null) Toast.makeText(this, "Do step 1 first", Toast.LENGTH_SHORT).show();
+                  return BlockService.me != null;
+              }
+
+              void flip(String key, boolean def) {
+                  if (!ready()) return;
+                  boolean now = !BlockService.prefs(this).getBoolean(key, def);
+                  BlockService.prefs(this).edit().putBoolean(key, now).apply();
+                  BlockService.me.apply();
+                  Toast.makeText(this, now ? "On" : "Off", Toast.LENGTH_SHORT).show();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/b/touchblocker/BlockService.java <<'EOF'
+          package com.b.touchblocker;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.*;
+          import android.graphics.*;
+          import android.hardware.display.DisplayManager;
+          import android.os.Build;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.*;
+          import java.util.*;
+
+          public class BlockService extends AccessibilityService implements DisplayManager.DisplayListener {
+              static BlockService me;
+              WindowManager wm;
+              final List<View> blocks = new ArrayList<>();
+              View editor;
+              String last = "";
+              final long[] presses = new long[3];
+
+              protected void onServiceConnected() {
+                  me = this;
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  ((DisplayManager) getSystemService(DISPLAY_SERVICE)).registerDisplayListener(this, null);
+                  apply();
+              }
+              public boolean onUnbind(Intent i) {
+                  ((DisplayManager) getSystemService(DISPLAY_SERVICE)).unregisterDisplayListener(this);
+                  closeEditor();
+                  clear();
+                  me = null;
+                  return false;
+              }
+              public void onAccessibilityEvent(AccessibilityEvent e) {}
+              public void onInterrupt() {}
+              public void onDisplayAdded(int id) {}
+              public void onDisplayRemoved(int id) {}
+              public void onDisplayChanged(int id) { if (!shape().equals(last)) apply(); }
+
+              static SharedPreferences prefs(Context c) { return c.getSharedPreferences("p", Context.MODE_PRIVATE); }
+
+              static void button(LinearLayout l, String text, Runnable action) {
+                  Button b = new Button(l.getContext());
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(v -> action.run());
+                  l.addView(b);
+              }
+
+              // Areas are saved as fractions of the upright screen: left,top,right,bottom;
+              List<RectF> load() {
+                  List<RectF> out = new ArrayList<>();
+                  for (String s : prefs(this).getString("z", "").split(";")) {
+                      String[] p = s.split(",");
+                      if (p.length == 4) out.add(new RectF(Float.parseFloat(p[0]), Float.parseFloat(p[1]),
+                              Float.parseFloat(p[2]), Float.parseFloat(p[3])));
+                  }
+                  return out;
+              }
+              void save(List<RectF> zones) {
+                  StringBuilder b = new StringBuilder();
+                  for (RectF r : zones)
+                      b.append(r.left).append(',').append(r.top).append(',').append(r.right).append(',').append(r.bottom).append(';');
+                  prefs(this).edit().putString("z", b.toString()).apply();
+              }
+
+              Point screen() {
+                  Point p = new Point();
+                  wm.getDefaultDisplay().getRealSize(p);
+                  return p;
+              }
+              int rotation() { return wm.getDefaultDisplay().getRotation(); }
+              String shape() { return screen().toString() + rotation(); }
+
+              WindowManager.LayoutParams params(int x, int y, int w, int h) {
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(w, h,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                          | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                          | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH,
+                          PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.LEFT;
+                  lp.x = x;
+                  lp.y = y;
+                  if (Build.VERSION.SDK_INT >= 28)
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      lp.setFitInsetsTypes(0);
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                  }
+                  return lp;
+              }
+
+              static RectF rotate(RectF n, int rot) {
+                  if (rot == Surface.ROTATION_90) return new RectF(n.top, 1 - n.right, n.bottom, 1 - n.left);
+                  if (rot == Surface.ROTATION_180) return new RectF(1 - n.right, 1 - n.bottom, 1 - n.left, 1 - n.top);
+                  if (rot == Surface.ROTATION_270) return new RectF(1 - n.bottom, n.left, 1 - n.top, n.right);
+                  return n;
+              }
+
+              void clear() {
+                  for (View v : blocks) wm.removeView(v);
+                  blocks.clear();
+              }
+              void apply() {
+                  clear();
+                  last = shape();
+                  if (editor != null || !prefs(this).getBoolean("on", true)) return;
+                  Point s = screen();
+                  for (RectF n : load()) {
+                      RectF r = rotate(n, rotation());
+                      View v = new View(this);
+                      if (prefs(this).getBoolean("show", false)) v.setBackgroundColor(0x55FF0000);
+                      wm.addView(v, params(Math.round(r.left * s.x), Math.round(r.top * s.y),
+                              Math.round(r.width() * s.x), Math.round(r.height() * s.y)));
+                      blocks.add(v);
+                  }
+              }
+
+              void edit() {
+                  if (editor != null) return;
+                  if (rotation() != Surface.ROTATION_0) {
+                      Toast.makeText(this, "Hold the phone upright first", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  clear();
+                  List<RectF> zones = load();
+                  View canvas = new View(this) {
+                      final Paint paint = new Paint();
+                      float sx, sy;
+                      RectF drag;
+                      void draw(Canvas c, RectF r) {
+                          c.drawRect(r.left * getWidth(), r.top * getHeight(), r.right * getWidth(), r.bottom * getHeight(), paint);
+                      }
+                      protected void onDraw(Canvas c) {
+                          c.drawColor(0x88000000);
+                          paint.setColor(0x99FF0000);
+                          for (RectF r : zones) draw(c, r);
+                          if (drag != null) draw(c, drag);
+                      }
+                      public boolean onTouchEvent(MotionEvent e) {
+                          float x = e.getX() / getWidth(), y = e.getY() / getHeight();
+                          int a = e.getActionMasked();
+                          if (a == MotionEvent.ACTION_DOWN) {
+                              sx = x;
+                              sy = y;
+                              drag = null;
+                          } else if (a == MotionEvent.ACTION_MOVE) {
+                              if (Math.abs(x - sx) > 0.02f || Math.abs(y - sy) > 0.02f)
+                                  drag = new RectF(Math.min(x, sx), Math.min(y, sy), Math.max(x, sx), Math.max(y, sy));
+                          } else if (a == MotionEvent.ACTION_UP) {
+                              if (drag == null) {
+                                  for (int i = zones.size() - 1; i >= 0; i--)
+                                      if (zones.get(i).contains(x, y)) { zones.remove(i); break; }
+                              } else {
+                                  if (drag.left < 0.05f) drag.left = 0;
+                                  if (drag.top < 0.03f) drag.top = 0;
+                                  if (drag.right > 0.95f) drag.right = 1;
+                                  if (drag.bottom > 0.97f) drag.bottom = 1;
+                                  drag.right = Math.max(drag.right, drag.left + 0.04f);
+                                  drag.bottom = Math.max(drag.bottom, drag.top + 0.02f);
+                                  zones.add(drag);
+                                  drag = null;
+                              }
+                              save(zones);
+                          }
+                          invalidate();
+                          return true;
+                      }
+                  };
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.VERTICAL);
+                  TextView hint = new TextView(this);
+                  hint.setText("Drag a box over each glue spot.\nTap a box to remove it.");
+                  hint.setTextColor(Color.WHITE);
+                  hint.setGravity(Gravity.CENTER);
+                  bar.addView(hint);
+                  button(bar, "Block all 4 edges", () -> {
+                      zones.add(new RectF(0, 0, 0.06f, 1));
+                      zones.add(new RectF(0.94f, 0, 1, 1));
+                      zones.add(new RectF(0, 0, 1, 0.03f));
+                      zones.add(new RectF(0, 0.97f, 1, 1));
+                      save(zones);
+                      canvas.invalidate();
+                  });
+                  button(bar, "Clear all", () -> { zones.clear(); save(zones); canvas.invalidate(); });
+                  button(bar, "Done", () -> {
+                      closeEditor();
+                      prefs(this).edit().putBoolean("on", true).apply();
+                      apply();
+                  });
+                  FrameLayout root = new FrameLayout(this);
+                  root.addView(canvas);
+                  root.addView(bar, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+                  Point s = screen();
+                  wm.addView(root, params(0, 0, s.x, s.y));
+                  editor = root;
+              }
+
+              void closeEditor() {
+                  if (editor != null) wm.removeView(editor);
+                  editor = null;
+              }
+
+              protected boolean onKeyEvent(KeyEvent e) {
+                  if (e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN && e.getAction() == KeyEvent.ACTION_DOWN
+                          && e.getRepeatCount() == 0) {
+                      presses[0] = presses[1];
+                      presses[1] = presses[2];
+                      presses[2] = e.getEventTime();
+                      if (presses[0] > 0 && presses[2] - presses[0] < 1500) {
+                          Arrays.fill(presses, 0);
+                          boolean on = editor == null && !prefs(this).getBoolean("on", true);
+                          closeEditor();
+                          prefs(this).edit().putBoolean("on", on).apply();
+                          apply();
+                          Toast.makeText(this, on ? "Blocking ON" : "Blocking OFF", Toast.LENGTH_SHORT).show();
+                      }
+                  }
+                  return false;
+              }
+          }
+          EOF
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk TouchBlocker.apk
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" TouchBlocker.apk --repo "$GITHUB_REPOSITORY" --title "Touch Blocker $GITHUB_RUN_NUMBER" --notes "APK below"
